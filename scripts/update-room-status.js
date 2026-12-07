@@ -1,21 +1,11 @@
 require('dotenv').config();
-const { createClient } = require('@supabase/supabase-js');
+const { PrismaClient } = require('@prisma/client');
 
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-if (!supabaseUrl || !supabaseServiceKey) {
-  console.error('Missing required environment variables for Supabase');
-  throw new Error('Missing required environment variables for Supabase');
+if (!process.env.DATABASE_URL) {
+  throw new Error('Missing required environment variable: DATABASE_URL');
 }
 
-// Initialize Supabase admin client
-const supabaseAdmin = createClient(supabaseUrl, supabaseServiceKey, {
-  auth: {
-    autoRefreshToken: false,
-    persistSession: false
-  }
-});
+const prisma = new PrismaClient();
 
 async function deactivateExpiredRooms() {
   try {
@@ -23,17 +13,12 @@ async function deactivateExpiredRooms() {
     const startTime = new Date();
     console.log('Current time:', startTime.toISOString());
 
-    // Get all rooms and filter by GMT-adjusted expiry time
-    console.log('Fetching rooms from database and checking GMT-adjusted expiry...');
-    const { data: allRooms, error: fetchError } = await supabaseAdmin
-      .from('chat_rooms')
-      .select('room_id, name, room_type, created_by, expires_at, created_at')
-      .eq('is_active', true);
-
-    if (fetchError) {
-      console.error('Error fetching rooms:', fetchError);
-      return;
-    }
+    // Get all active rooms and filter by their UTC expiry time
+    console.log('Fetching rooms from database and checking expiry...');
+    const allRooms = await prisma.chat_rooms.findMany({
+      where: { is_active: true },
+      select: { room_id: true, name: true, room_type: true, created_by: true, expires_at: true, created_at: true }
+    });
 
     // expires_at is a timestamptz stored in UTC; compare directly —
     // adding a manual IST offset delayed every deactivation by 5.5h
@@ -61,21 +46,18 @@ async function deactivateExpiredRooms() {
     for (const room of expiredRooms) {
       try {
         console.log(`\nProcessing expired room: ${room.room_id} (${room.name || 'Unnamed'}) - Type: ${room.room_type || 'chat'}`);
-        // Calculate GMT-adjusted expiry time for logging
-        const originalExpiry = new Date(room.expires_at);
-        const gmtExpiry = new Date(originalExpiry.getTime() + (5.5 * 60 * 60 * 1000));
-        console.log(`Room expired at: ${room.expires_at} (Original), GMT adjusted: ${gmtExpiry.toISOString()}, created at: ${room.created_at}`);
+        // Keep the adjusted time for diagnostic logging only, not expiry comparisons.
+        const gmtExpiry = new Date(room.expires_at.getTime() + (5.5 * 60 * 60 * 1000));
+        console.log(`Room expired at: ${room.expires_at.toISOString()} (Original), GMT adjusted: ${gmtExpiry.toISOString()}, created at: ${room.created_at?.toISOString() ?? 'unknown'}`);
         
         // Deactivate the room
         console.log(`Deactivating room ${room.room_id}...`);
-        const { error: deactivateError } = await supabaseAdmin
-          .from('chat_rooms')
-          .update({ is_active: false })
-          .eq('room_id', room.room_id);
-
-        if (deactivateError) {
-          console.error(`Error deactivating room ${room.room_id}:`, deactivateError);
-          errorCount++;
+        const { count } = await prisma.chat_rooms.updateMany({
+          where: { room_id: room.room_id, is_active: true },
+          data: { is_active: false }
+        });
+        if (count === 0) {
+          console.log(`Room ${room.room_id} is no longer active, skipping.`);
           continue;
         }
         
@@ -101,6 +83,8 @@ async function deactivateExpiredRooms() {
   } catch (error) {
     console.error('❌ Deactivation script failed with error:', error);
     throw error;
+  } finally {
+    await prisma.$disconnect();
   }
 }
 
@@ -110,10 +94,10 @@ if (require.main === module) {
     try {
       await deactivateExpiredRooms();
       console.log('\n🎉 Deactivation completed successfully.');
-      process.exit(0);
+      process.exitCode = 0;
     } catch (error) {
       console.error('❌ Deactivation failed:', error);
-      process.exit(1);
+      process.exitCode = 1;
     }
   })();
 }

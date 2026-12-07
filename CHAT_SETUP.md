@@ -1,6 +1,6 @@
-# Supabase Real-time Chat Setup Guide
+# PostgreSQL Chat Setup
 
-This guide will help you set up the new Supabase real-time chat functionality for your file sharing application.
+Chat and collaborative editing use server-side Prisma queries and periodic API polling; browser Supabase credentials and Supabase Realtime are not needed.
 
 ## Prerequisites
 
@@ -15,71 +15,36 @@ This guide will help you set up the new Supabase real-time chat functionality fo
 Add the following environment variables to your `.env.local` file:
 
 ```env
-NEXT_PUBLIC_SUPABASE_URL=your_supabase_project_url
-NEXT_PUBLIC_SUPABASE_ANON_KEY=your_supabase_anon_key
-SUPABASE_SERVICE_ROLE_KEY=your_supabase_service_role_key
+DATABASE_URL=your_pooled_postgres_url
+DIRECT_URL=your_direct_postgres_url
 ```
 
-You can find these values in your Supabase project dashboard under Settings > API.
+Find the PostgreSQL connection strings in your Supabase Database settings. Keep them server-side; the browser needs no Supabase key.
 
 ### 2. Database Schema
 
-Run the SQL schema in your Supabase SQL editor. Copy and paste the contents of `scripts/supabase-chat-schema.sql` into the SQL editor and execute it.
+The application expects existing chat tables in the `silentparcel` schema. Do **not** blindly run the legacy `scripts/supabase-chat-schema.sql`: its unqualified statements may create tables in `public`. If migrating from `public`, move the tables, policies and triggers to `silentparcel` with a reviewed migration; see `README.md` for deployment requirements.
 
-This will create:
-- `chat_rooms` table for room management
-- `chat_messages` table for real-time messages
-- `chat_participants` table for user tracking
-- Row Level Security policies
-- Real-time subscriptions
-- Automatic expiry triggers
+Verify that `chat_rooms`, `chat_messages`, `chat_participants`, `collaborative_code_documents`, and `user_cursors` already exist in `silentparcel`. Prisma mappings do not create or move production data.
 
-### 3. Enable Real-time
+### 3. Polling
 
-In your Supabase dashboard:
-1. Go to Database > Replication
-2. Enable real-time for the following tables:
-   - `chat_rooms`
-   - `chat_messages`
-   - `chat_participants`
+The browser polls the chat APIs every 2 seconds. No Realtime publication or browser database grants are necessary. Collaborative code and cursor polling use the room APIs; frequent polling increases server and database load compared with Realtime.
 
 ### 4. Install Dependencies
 
-The required dependencies are already in your `package.json`:
-- `@supabase/supabase-js` - Supabase client
-- All other dependencies are already installed
+Install the dependencies from `package.json` with `pnpm install`; `@prisma/client` handles server-side PostgreSQL access.
 
 ### 5. File Structure
 
-The new chat system includes:
-
-```
-app/
-├── api/chat/
-│   ├── rooms/route.ts          # Room creation and verification
-│   ├── messages/route.ts       # Message handling
-│   └── participants/route.ts   # Participant management
-├── rooms/
-│   ├── create/page.tsx         # New separate create room page
-│   ├── [id]/page.tsx           # Updated room page with Supabase
-│   └── page.tsx                # Updated rooms listing
-components/
-├── supabase-chat-interface.tsx # New Supabase chat interface
-└── chat-interface.tsx          # Original interface (kept for reference)
-hooks/
-└── use-supabase-chat.ts        # Supabase real-time hook
-scripts/
-├── supabase-chat-schema.sql    # Database schema
-└── cleanup-expired-chat-rooms.js # Cleanup script
-```
+The chat APIs live under `app/api/chat/`; `hooks/use-supabase-chat.ts` retains its name for compatibility but now polls the server. The collaborative editor lives in `components/rooms/collaborative-code-interface.tsx`.
 
 ## Features
 
-### Real-time Chat
-- Instant message delivery using Supabase real-time
-- Live participant status updates
-- Connection status indicators
-- Automatic reconnection
+### Polled Chat
+- Messages and participant status refresh approximately every 2 seconds
+- Connection status reflects successful API polling
+- Failed polling requests are retried on the next interval
 
 ### Room Management
 - Secure room creation with auto-generated passwords
@@ -89,7 +54,7 @@ scripts/
 
 ### User Experience
 - Anonymous usernames with auto-generation
-- Real-time participant list
+- Periodically refreshed participant list
 - Online/offline status
 - Message timestamps
 - Auto-scroll to latest messages
@@ -128,12 +93,12 @@ You can set up a cron job to run this periodically:
 
 1. **Create a Room**: Navigate to `/rooms` and click "Create Secret Room"
 2. **Join a Room**: Use the room link or enter the room ID and password
-3. **Chat**: Messages are delivered in real-time to all participants
+3. **Chat**: Messages become visible on the next successful poll
 4. **Leave**: Click "Leave Room" to exit
 
 ## Security Features
 
-- Row Level Security (RLS) policies
+- Server-side database access; review database permissions and endpoint authorization independently
 - Password-protected rooms
 - Anonymous usernames
 - Automatic room expiry
@@ -142,30 +107,28 @@ You can set up a cron job to run this periodically:
 ## Troubleshooting
 
 ### Connection Issues
-- Check your Supabase URL and keys
-- Verify real-time is enabled in Supabase dashboard
-- Check browser console for errors
+- Verify `DATABASE_URL` is set on the server and the database is reachable
+- Check server logs and browser network responses for errors
 
 ### Database Issues
 - Ensure the schema is properly applied
-- Check RLS policies are active
+- Check database-role privileges and applicable RLS policies
 - Verify table permissions
 
-### Real-time Not Working
-- Confirm real-time is enabled for all tables
-- Check network connectivity
-- Verify Supabase project status
+### Polling Not Working
+- Confirm the `/api/chat/` endpoints respond and the room has not expired
+- Check network connectivity and server logs
 
 ## Migration from Old System
 
-The old chat system is preserved in `components/chat-interface.tsx` for reference. The new system is completely separate and doesn't affect existing functionality.
+The server APIs now back chat and collaborative editing; Supabase Realtime and browser Supabase API keys are no longer used.
 
 ## Performance Considerations
 
 - Messages are limited to 100 per room by default
 - Rooms auto-expire to prevent data accumulation
-- Real-time subscriptions are properly cleaned up
-- Participant status updates are debounced
+- Polling stops on unmount; frequent polling increases server and database load
+- Concurrent code edits can conflict; the editor keeps local unsaved text and asks for manual resolution
 
 ## Future Enhancements
 

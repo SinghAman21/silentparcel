@@ -53,7 +53,7 @@ export async function PUT(
 ) {
   try {
     const { id: roomId, documentId } = await params;
-    const { content, language, documentName, userId, lastEditedBy } = await request.json();
+    const { content, language, documentName, userId, lastEditedBy, expectedUpdatedAt } = await request.json();
 
     if (!roomId || !documentId) {
       return NextResponse.json(
@@ -89,7 +89,27 @@ export async function PUT(
     }
 
     try {
-      const updated = await prisma.collaborative_code_documents.update({ where: { id: existing.id }, data: updateData });
+      if (expectedUpdatedAt !== undefined) {
+        if (typeof expectedUpdatedAt !== 'string' || !Number.isFinite(Date.parse(expectedUpdatedAt))) {
+          return NextResponse.json({ error: 'Invalid document version' }, { status: 400 });
+        }
+        // Prisma dates expose milliseconds, while PostgreSQL may store microseconds.
+        // Match that millisecond interval and always advance the stored version.
+        const expectedMs = Date.parse(expectedUpdatedAt);
+        const result = await prisma.collaborative_code_documents.updateMany({
+          where: {
+            id: existing.id, room_id: roomId, is_active: true,
+            updated_at: { gte: new Date(expectedMs), lt: new Date(expectedMs + 1) },
+          },
+          data: { ...updateData, updated_at: new Date(Math.max(Date.now(), existing.updated_at.getTime() + 1)) },
+        });
+        if (!result.count) {
+          return NextResponse.json({ error: 'Document changed on another client; reload to resolve' }, { status: 409 });
+        }
+      } else {
+        await prisma.collaborative_code_documents.update({ where: { id: existing.id }, data: { ...updateData, updated_at: new Date() } });
+      }
+      const updated = await prisma.collaborative_code_documents.findUniqueOrThrow({ where: { id: existing.id } });
       console.log('chat - update document complete');
       return NextResponse.json({ success: true, document: {
         id: updated.id,

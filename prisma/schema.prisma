@@ -6,6 +6,7 @@ datasource db {
   provider  = "postgresql"
   url       = env("DATABASE_URL")
   directUrl = env("DIRECT_URL")
+  schemas   = ["silentparcel"]
 }
 
 /// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
@@ -27,6 +28,7 @@ model audit_logs {
   @@index([resource_type, resource_id], map: "idx_audit_logs_resource")
   @@index([resource_id], map: "idx_audit_logs_resource_id")
   @@index([user_id], map: "idx_audit_logs_user")
+  @@schema("silentparcel")
 }
 
 /// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
@@ -43,6 +45,7 @@ model chat_messages {
   @@index([created_at], map: "idx_chat_messages_created_at")
   @@index([room_id], map: "idx_chat_messages_room_id")
   @@index([user_id], map: "idx_chat_messages_user_id")
+  @@schema("silentparcel")
 }
 
 /// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
@@ -62,6 +65,7 @@ model chat_participants {
   @@index([room_id], map: "idx_chat_participants_room_id")
   @@index([user_id], map: "idx_chat_participants_user_id")
   @@index([username], map: "idx_chat_participants_username")
+  @@schema("silentparcel")
 }
 
 /// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
@@ -86,6 +90,7 @@ model chat_rooms {
   @@index([expires_at], map: "idx_chat_rooms_expires_at")
   @@index([room_id], map: "idx_chat_rooms_room_id")
   @@index([room_type], map: "idx_chat_rooms_room_type")
+  @@schema("silentparcel")
 }
 
 /// This model or at least one of its fields has comments in the database, and requires an additional setup for migrations: Read more: https://pris.ly/d/database-comments
@@ -108,6 +113,7 @@ model collaborative_code_documents {
   @@index([language], map: "idx_code_documents_language")
   @@index([room_id], map: "idx_code_documents_room_id")
   @@index([updated_at], map: "idx_code_documents_updated_at")
+  @@schema("silentparcel")
 }
 
 /// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
@@ -123,6 +129,7 @@ model user_cursors {
 
   @@index([room_id], map: "idx_user_cursors_room_id")
   @@index([user_id], map: "idx_user_cursors_user_id")
+  @@schema("silentparcel")
 }
 
 /// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
@@ -145,6 +152,8 @@ model zip_file_metadata {
   encrypted_key        String                 @default("")
   name                 String?
   zip_subfile_metadata zip_subfile_metadata[]
+
+  @@schema("silentparcel")
 }
 
 /// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
@@ -159,4 +168,6 @@ model zip_subfile_metadata {
   extracted         Boolean?          @default(false)
   downloaded_at     DateTime          @default(dbgenerated("(now() AT TIME ZONE 'Asia/Kolkata'::text)")) @db.Timestamp(6)
   zip_file_metadata zip_file_metadata @relation(fields: [zip_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@schema("silentparcel")
 }

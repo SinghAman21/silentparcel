@@ -22,7 +22,7 @@ import { useSupabaseChat, ChatMessage, ChatParticipant } from "@/hooks/use-supab
 import { useToast } from "@/hooks/use-toast";
 
 import { CompactUserDisplay } from "@/components/rooms/compact-user-display";
-import { supabase } from "@/lib/supabase";
+
 
 // Encryption utilities using Web Crypto API (browser-compatible)
 const encryptMessage = async (message: string, password: string): Promise<string> => {
@@ -143,13 +143,12 @@ interface CursorPosition {
   lastSeen?: number;
 }
 
-type RealtimeChannel = ReturnType<typeof supabase.channel>;
 
-const DOCUMENT_TABLE = "collaborative_code_documents";
 const DOCUMENT_NAME = "main"; // single doc per room
 const DEBOUNCE_MS = 400;
 const CURSOR_THROTTLE_MS = 200;
 const CURSOR_STALE_MS = 15_000;
+const DOCUMENT_POLL_MS = 1500;
 
 export function CollaborativeCodeInterface({
   roomId,
@@ -192,8 +191,7 @@ export function CollaborativeCodeInterface({
   const [startX, setStartX] = useState(0);
   const [startWidth, setStartWidth] = useState(0);
 
-  // Supabase auth user
-  const [userId, setUserId] = useState<string | null>(null);
+
   const [isCurrentUserAdmin, setIsCurrentUserAdmin] = useState(false);
   const [sessionExpiry, setSessionExpiry] = useState<number | null>(null);
 
@@ -203,11 +201,14 @@ export function CollaborativeCodeInterface({
   const editorRef = useRef<MonacoEditorTypes.IStandaloneCodeEditor | null>(null);
   const monacoRef = useRef<typeof import("monaco-editor") | null>(null);
 
-  // Realtime + flow control refs
-  const channelRef = useRef<RealtimeChannel | null>(null);
+  // Flow control for polling and optimistic saves.
   const isRemoteUpdateRef = useRef(false);
   const debounceTimerRef = useRef<number | null>(null);
   const lastLocalContentRef = useRef<string>("");
+  const lastSavedAtRef = useRef<string | null>(null);
+  const isDirtyRef = useRef(false);
+  const isSavingRef = useRef(false);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const lastCursorSentRef = useRef<number>(0);
 
   // Monaco's onDidChangeModelContent handler registers once at mount, so it
@@ -229,6 +230,7 @@ export function CollaborativeCodeInterface({
   const {
     messages,
     participants,
+    userId,
     isConnected: chatConnected,
     error: chatError,
     sendMessage,
@@ -239,13 +241,6 @@ export function CollaborativeCodeInterface({
     fetchParticipants
   } = useSupabaseChat(roomId);
 
-  // Get auth user once
-  useEffect(() => {
-    (async () => {
-      const { data } = await supabase.auth.getUser();
-      setUserId(data.user?.id ?? null);
-    })();
-  }, []);
 
   // Decrypt messages when they arrive or room password changes
   useEffect(() => {
@@ -543,11 +538,15 @@ export function CollaborativeCodeInterface({
         
         console.log(`Loaded document: ${doc.documentName} (${doc.language})`);
         
-        setInitialCode(content);
-        lastLocalContentRef.current = content;
+        if (!isDirtyRef.current) {
+          setInitialCode(content);
+          lastLocalContentRef.current = content;
+        }
+        lastSavedAtRef.current = doc.updatedAt ?? null;
         setSelectedLanguage(doc.language || "javascript");
         setLastEditedBy(doc.lastEditedBy);
         setCurrentDocumentId(doc.id);
+        currentDocumentIdRef.current = doc.id;
         
         if (doc.updatedAt) {
           setLastEditedAt(new Date(doc.updatedAt).toLocaleString());
@@ -586,14 +585,18 @@ export function CollaborativeCodeInterface({
           const createData = await createResponse.json();
           if (createData.success && createData.document) {
             setCurrentDocumentId(createData.document.id);
+            currentDocumentIdRef.current = createData.document.id;
+            lastSavedAtRef.current = createData.document.updatedAt;
+            if (!isDirtyRef.current) {
+              lastLocalContentRef.current = createData.document.content ?? "";
+              setInitialCode(lastLocalContentRef.current);
+            }
             console.log(`Created initial document: ${createData.document.id}`);
           }
         }
         
-        setInitialCode("");
         setLastEditorName(username || "-");
         setLastEditedAt(new Date().toLocaleString());
-        lastLocalContentRef.current = "";
       }
     } catch (error) {
       console.error("Exception loading document:", error);
@@ -610,131 +613,99 @@ export function CollaborativeCodeInterface({
     }
   }, [roomId, selectedLanguage, userId, username, participants, toast]);
 
-  // Supabase Realtime channel: code + cursor broadcasts
+  // Poll persisted documents/cursors. No browser Supabase credentials are required.
   useEffect(() => {
     if (!roomId || !username) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
 
-    let mounted = true;
-
-    (async () => {
-      await ensureAndLoadDocument();
-      // Cleanup may have run while we awaited — don't create a channel it can never remove
-      if (!mounted) return;
-
-      const channel = supabase.channel(`code-room-${roomId}`);
-      channelRef.current = channel;
-
-      // Incoming code updates (broadcast)
-      channel.on("broadcast", { event: "code-update" }, (payload: any) => {
-        const content: string | undefined = payload?.payload?.content;
-        const editorUsername: string | undefined = payload?.payload?.username;
-        const ts: string | undefined = payload?.payload?.updatedAt;
-        if (typeof content !== "string") return;
-
-        const current = editorRef.current?.getValue?.() ?? initialCode;
-        if (current === content) return;
-
-        isRemoteUpdateRef.current = true;
-        if (editorRef.current) {
-          editorRef.current.setValue(content);
-        } else {
-          setInitialCode(content);
+    const poll = async () => {
+      const versionAtRequest = lastSavedAtRef.current;
+      try {
+        const [docResponse, cursorResponse] = await Promise.all([
+          fetch("/api/chat/rooms/" + encodeURIComponent(roomId) + "/documents", { cache: "no-store" }),
+          fetch("/api/chat/rooms/" + encodeURIComponent(roomId) + "/cursors", { cache: "no-store" }),
+        ]);
+        if (!docResponse.ok || !cursorResponse.ok) throw new Error("Room polling failed");
+        const [docData, cursorData] = await Promise.all([docResponse.json(), cursorResponse.json()]);
+        if (!active) return;
+        const doc = docData.documents?.find((item: any) => item.id === currentDocumentIdRef.current);
+        if (doc && versionAtRequest === lastSavedAtRef.current && !isDirtyRef.current && !isSavingRef.current) {
+          const content = doc.content ?? "";
+          const current = editorRef.current?.getValue() ?? lastLocalContentRef.current;
+          if (current !== content) {
+            isRemoteUpdateRef.current = true;
+            if (editorRef.current) editorRef.current.setValue(content);
+            else setInitialCode(content);
+            isRemoteUpdateRef.current = false;
+            lastLocalContentRef.current = content;
+          }
+          lastSavedAtRef.current = doc.updatedAt;
+          setLastEditedBy(doc.lastEditedBy);
+          if (doc.updatedAt) setLastEditedAt(new Date(doc.updatedAt).toLocaleString());
+          const editorName = participants.find(p => p.userId === doc.lastEditedBy)?.username;
+          if (editorName) setLastEditorName(editorName);
         }
-        lastLocalContentRef.current = content;
-        setTimeout(() => (isRemoteUpdateRef.current = false), 30);
 
-        if (editorUsername) setLastEditorName(editorUsername);
-        if (ts) setLastEditedAt(new Date(ts).toLocaleString());
-      });
-
-      // Incoming cursor updates (broadcast)
-      channel.on("broadcast", { event: "cursor-update" }, (payload: any) => {
-        const p = payload?.payload;
-        if (!p || p.username === username) return;
-
-        setCursorPositions((prev) => {
-          const others = prev.filter((c) => c.username !== p.username);
-          return [
-            ...others,
-            {
-              username: p.username,
-              color: p.color,
-              lineNumber: p.lineNumber,
-              column: p.column,
-              lastSeen: Date.now()
+        const cursors: CursorPosition[] = (cursorData.cursors || [])
+          .filter((item: any) => item.user_id !== userId &&
+            Number.isSafeInteger(item.cursor_data?.lineNumber) &&
+            Number.isSafeInteger(item.cursor_data?.column))
+          .map((item: any) => ({
+            username: item.username,
+            color: getCursorColor(item.username),
+            lineNumber: item.cursor_data.lineNumber,
+            column: item.cursor_data.column,
+            lastSeen: Date.now(),
+          }));
+        setCursorPositions(cursors);
+        if (editorRef.current && monacoRef.current) {
+          const editor = editorRef.current;
+          const monaco = monacoRef.current;
+          const seen = new Set<string>();
+          for (const cursor of cursors) {
+            seen.add(cursor.username);
+            const className = "remote-cursor-" + safeCssClass(cursor.username);
+            injectCursorStyles(className, cursor.color);
+            const range = new monaco.Range(cursor.lineNumber, cursor.column, cursor.lineNumber, cursor.column);
+            const previous = remoteCursorDecorationsRef.current.get(cursor.username) ?? [];
+            const ids = editor.deltaDecorations(previous, [{ range, options: {
+              className,
+              after: { content: " " + cursor.username + " ", inlineClassName: className + "-label" },
+              stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
+            } }] as any);
+            remoteCursorDecorationsRef.current.set(cursor.username, ids);
+          }
+          for (const [name, ids] of remoteCursorDecorationsRef.current) {
+            if (!seen.has(name)) {
+              editor.deltaDecorations(ids, []);
+              remoteCursorDecorationsRef.current.delete(name);
             }
-          ];
-        });
-
-        // Render remote cursor decoration
-        if (!editorRef.current || !monacoRef.current) return;
-        try {
-          const monaco = monacoRef.current!;
-          const editor = editorRef.current!;
-          const model = editor.getModel();
-          if (!model) return;
-
-          // Prepare a decoration range at the caret position (zero-length)
-          const position = new monaco.Position(p.lineNumber, p.column);
-          const range = new monaco.Range(
-            position.lineNumber,
-            position.column,
-            position.lineNumber,
-            position.column
-          );
-
-          const className = `remote-cursor-${safeCssClass(p.username)}`;
-          // Create/Update CSS for this user's cursor color
-          injectCursorStyles(className, p.color);
-
-          const newDecorations = [
-            {
-              range,
-              options: {
-                className, // draws a caret
-                // small after-content label with username
-                after: {
-                  content: ` ${p.username} `,
-                  inlineClassName: `${className}-label`
-                },
-                stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges
-              }
-            }
-          ];
-
-          const prevIds = remoteCursorDecorationsRef.current.get(p.username) ?? [];
-          const newIds = editor.deltaDecorations(prevIds, newDecorations as any);
-          remoteCursorDecorationsRef.current.set(p.username, newIds);
-        } catch (e) {
-          console.error("Cursor decoration error:", e);
+          }
         }
-      });
-
-      await channel.subscribe();
-      if (!mounted) {
-        // Unmounted mid-subscribe — tear the channel down instead of leaking it
-        supabase.removeChannel(channel);
-        if (channelRef.current === channel) channelRef.current = null;
-        return;
+        setIsConnected(true);
+      } catch (error) {
+        if (active) {
+          console.error("Room polling failed:", error);
+          setIsConnected(false);
+        }
+      } finally {
+        if (active) timer = setTimeout(poll, DOCUMENT_POLL_MS);
       }
-      setIsConnected(true);
-    })();
+    };
 
+    void ensureAndLoadDocument().then(() => { if (active) void poll(); });
     return () => {
-      mounted = false;
-      if (channelRef.current) {
-        supabase.removeChannel(channelRef.current);
-        channelRef.current = null;
-      }
+      active = false;
+      clearTimeout(timer);
       setIsConnected(false);
-      // Clear remote cursor decorations
       if (editorRef.current) {
-        const editor = editorRef.current;
         const allIds = Array.from(remoteCursorDecorationsRef.current.values()).flat();
-        if (allIds.length) editor.deltaDecorations(allIds, []);
+        if (allIds.length) editorRef.current.deltaDecorations(allIds, []);
       }
       remoteCursorDecorationsRef.current.clear();
     };
+    // The document is loaded once per room/join; live state is read through refs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [roomId, username]);
 
@@ -746,8 +717,7 @@ export function CollaborativeCodeInterface({
     return () => clearInterval(id);
   }, []);
 
-  // Drop any pending debounced save on unmount — it would otherwise fire
-  // after leaving, broadcasting on a removed channel and setting state
+  // Drop any pending debounced save on unmount.
   useEffect(() => {
     return () => {
       if (debounceTimerRef.current) {
@@ -771,107 +741,82 @@ export function CollaborativeCodeInterface({
         setTimeout(() => (isRemoteUpdateRef.current = false), 30);
       }
 
-      // Broadcast + persist content (debounced)
+      // Persist content (debounced); polls never overwrite unsaved edits.
       editor.onDidChangeModelContent(() => {
         if (isRemoteUpdateRef.current) return;
 
         const content = editor.getValue();
-        if (content === lastLocalContentRef.current) return;
+        if (content === lastLocalContentRef.current && !isDirtyRef.current) return;
+        isDirtyRef.current = true;
 
         // Debounce
         if (debounceTimerRef.current) window.clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = window.setTimeout(async () => {
-          lastLocalContentRef.current = content;
-
-          const updatedAt = new Date().toISOString();
-
-          // Broadcast (fast)
-          try {
-            if (channelRef.current) {
-              channelRef.current.send({
-                type: "broadcast",
-                event: "code-update",
-                payload: {
-                  content,
-                  username: usernameRef.current, // for UI hints on listeners
-                  updatedAt
-                }
-              });
+        debounceTimerRef.current = window.setTimeout(() => {
+          // Serialize writes so each edit uses the version returned by the prior save.
+          saveQueueRef.current = saveQueueRef.current.then(async () => {
+            if (editor.getValue() !== content) return; // superseded by a newer edit
+            if (!currentDocumentIdRef.current || !lastSavedAtRef.current) {
+              toast({ title: "Document not ready", description: "Cannot save until the document loads. Your edits remain in the editor.", variant: "destructive" });
+              return;
             }
-          } catch (err) {
-            console.error("Broadcast code-update failed:", err);
-          }
-
-          // Persist to DB via API
-          try {
-            if (currentDocumentIdRef.current) {
-              // Update existing document
-              const response = await fetch(`/api/chat/rooms/${roomId}/documents/${currentDocumentIdRef.current}`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
+            isSavingRef.current = true;
+            try {
+              const documentId = currentDocumentIdRef.current!;
+              const url = "/api/chat/rooms/" + encodeURIComponent(roomId) + "/documents/" + encodeURIComponent(documentId);
+              const response = await fetch(url, {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
+                  expectedUpdatedAt: lastSavedAtRef.current,
                   content,
                   language: selectedLanguageRef.current,
-                  userId: userIdRef.current
-                })
+                  userId: userIdRef.current,
+                }),
               });
-
               if (!response.ok) {
-                console.error('Failed to update document via API');
-              }
-            } else {
-              // Create new document
-              const response = await fetch(`/api/chat/rooms/${roomId}/documents`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  documentName: DOCUMENT_NAME,
-                  language: selectedLanguageRef.current,
-                  content,
-                  userId: userIdRef.current
-                })
-              });
-
-              if (response.ok) {
-                const data = await response.json();
-                if (data.success && data.document) {
-                  setCurrentDocumentId(data.document.id);
+                if (response.status === 409) {
+                  toast({ title: "Document conflict", description: "Another editor changed this document. Copy your edits and reload the room to resolve.", variant: "destructive" });
                 }
-              } else {
-                console.error('Failed to create document via API');
+                throw new Error("Document save failed: " + response.status);
               }
+              const data = await response.json();
+              if (data.document) {
+                currentDocumentIdRef.current = data.document.id;
+                setCurrentDocumentId(data.document.id);
+                lastSavedAtRef.current = data.document.updatedAt;
+              }
+              lastLocalContentRef.current = content;
+              isDirtyRef.current = editor.getValue() !== content;
+              setLastEditorName(usernameRef.current || "-");
+              setLastEditedAt(new Date().toLocaleString());
+            } catch (error) {
+              console.error("Persist doc exception:", error);
+              toast({ title: "Document not saved", description: "Your edits remain in the editor. Copy them before reloading, or edit again to retry.", variant: "destructive" });
+            } finally {
+              isSavingRef.current = false;
             }
-
-            // Update UI hints immediately
-            setLastEditorName(usernameRef.current || "-");
-            setLastEditedAt(new Date().toLocaleString());
-          } catch (err) {
-            console.error("Persist doc exception:", err);
-          }
+          });
         }, DEBOUNCE_MS);
       });
 
-      // Cursor movement -> throttle broadcasts
+      // Persist cursor positions in the room-scoped database table.
       editor.onDidChangeCursorPosition((e) => {
-        try {
-          if (!channelRef.current) return;
-          const now = Date.now();
-          if (now - lastCursorSentRef.current < CURSOR_THROTTLE_MS) return;
-          lastCursorSentRef.current = now;
+        const now = Date.now();
+        if (!usernameRef.current || now - lastCursorSentRef.current < CURSOR_THROTTLE_MS) return;
+        lastCursorSentRef.current = now;
+        void fetch("/api/chat/rooms/" + encodeURIComponent(roomId) + "/cursors", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            userId: userIdRef.current,
+            username: usernameRef.current,
 
-          channelRef.current.send({
-            type: "broadcast",
-            event: "cursor-update",
-            payload: {
-              username: usernameRef.current,
-              color: getCursorColor(usernameRef.current),
-              lineNumber: e.position.lineNumber,
-              column: e.position.column
-            }
-          });
-        } catch (err) {
-          console.error("cursor-update broadcast failed:", err);
-        }
+            lineNumber: e.position.lineNumber,
+            column: e.position.column,
+          }),
+        }).then(response => {
+          if (!response.ok) console.error("Cursor update failed:", response.status);
+        }).catch(error => console.error("Cursor update failed:", error));
       });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -881,29 +826,33 @@ export function CollaborativeCodeInterface({
   // Change language: update Monaco + persist language column
   const handleLanguageChange = async (language: string) => {
     setSelectedLanguage(language);
+    selectedLanguageRef.current = language;
     if (editorRef.current && monacoRef.current) {
       monacoRef.current.editor.setModelLanguage(editorRef.current.getModel()!, language);
     }
     
-    // Persist language change via API
-    try {
-      if (currentDocumentId) {
-        const response = await fetch(`/api/chat/rooms/${roomId}/documents/${currentDocumentId}`, {
+    // Use the same queue/version as content saves to avoid racing a pending edit.
+    saveQueueRef.current = saveQueueRef.current.then(async () => {
+      const documentId = currentDocumentIdRef.current;
+      if (!documentId || !lastSavedAtRef.current) return;
+      isSavingRef.current = true;
+      try {
+        const response = await fetch(`/api/chat/rooms/${encodeURIComponent(roomId)}/documents/${encodeURIComponent(documentId)}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            language,
-            userId: userId
-          })
+          body: JSON.stringify({ language, userId, expectedUpdatedAt: lastSavedAtRef.current })
         });
-        
-        if (!response.ok) {
-          console.error('Failed to update document language via API');
-        }
+        if (!response.ok) throw new Error(`Language save failed: ${response.status}`);
+        const data = await response.json();
+        lastSavedAtRef.current = data.document.updatedAt;
+      } catch (error) {
+        isDirtyRef.current = true;
+        console.error('Failed to persist language:', error);
+        toast({ title: 'Language not saved', description: 'Another editor may have changed the document. Copy your edits before reloading.', variant: 'destructive' });
+      } finally {
+        isSavingRef.current = false;
       }
-    } catch (e) {
-      console.error("Failed to persist language:", e);
-    }
+    });
   };
 
   // FIXED: Enhanced join room logic with session management and participant refresh

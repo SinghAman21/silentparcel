@@ -23,12 +23,10 @@ A secure, end-to-end encrypted data sharing platform built with Next.js, featuri
 - **Modern UI**: Beautiful, responsive interface with dark/light themes
 
 ### Collaborative Features
-- **Real-time Chat Rooms**: Anonymous ephemeral chat rooms with auto-deletion
-- **Collaborative Coding**: Live collaborative code editing with custom cursors
+- **Chat Rooms**: Anonymous ephemeral chat rooms with periodic refresh and auto-deletion
+- **Collaborative Coding**: Polled collaborative code editing with shared cursors
 - **Multi-language Support**: JavaScript, TypeScript, Python, Java, C/C++, HTML/CSS, JSON, Markdown
-- **Y.js Integration**: Built on Y.js for reliable real-time collaboration
-- **WebRTC Communication**: Peer-to-peer communication for low latency
-- **Code Synchronization**: Automatic conflict resolution and synchronization
+- **Code Synchronization**: Debounced saves with optimistic version checks; conflicting edits require manual resolution
 - **File Download**: Download code files with proper extensions
 - **Tabbed Interface**: Switch between code editor and chat seamlessly
 
@@ -48,9 +46,7 @@ A secure, end-to-end encrypted data sharing platform built with Next.js, featuri
 - **File Storage**: Appwrite Cloud Storage
 - **Encryption**: AES-256 with crypto-js
 - **Virus Scanning**: ClamAV integration with appwrite ( inbuilt )
-- **Real-time**: Supabase real-time subscriptions for chat
-- **Collaborative Coding**: Y.js, y-monaco, y-webrtc, Monaco Editor
-- **WebRTC**: Peer-to-peer communication for low-latency collaboration
+- **Chat and Collaborative Coding**: Server-side Prisma APIs, periodic polling, Monaco Editor
 
 ### Key Components
 
@@ -102,10 +98,10 @@ pnpm install
 Create a `.env.local` file in the root directory:
 
 ```env
-# Supabase Configuration
-NEXT_PUBLIC_SUPABASE_URL=your_supabase_url
-NEXT_PUBLIC_SUPABASE_ANON_KEY=your_supabase_anon_key
-SUPABASE_SERVICE_ROLE_KEY=your_supabase_service_role_key
+
+# Server-side Prisma: pooled connection for runtime and direct connection for schema management
+DATABASE_URL=your_pooled_postgres_url
+DIRECT_URL=your_direct_postgres_url
 
 # Appwrite Configuration
 NEXT_PUBLIC_APPWRITE_ENDPOINT=your_appwrite_endpoint
@@ -126,12 +122,10 @@ REDIS_URL=your_redis_url
 ```
 
 ### 4. Database Setup
-Run the SQL script to create required tables:
 
-```bash
-# Connect to your Supabase database and run:
-psql -h your_supabase_host -U postgres -d postgres -f scripts/setup-supabase.sql
-```
+Prisma reads and writes tables in the `silentparcel` PostgreSQL schema. Both connection URLs must point to the **same database**: `DATABASE_URL` is used by the production server and cleanup jobs (prefer a Supabase pooler endpoint); `DIRECT_URL` is used by Prisma schema-management commands such as `prisma db push` and migrations (prefer a direct connection, or the session pooler if direct connections are unavailable). `prisma generate` generates a client without pushing changes or connecting to the database. No Supabase API key is needed: browser chat and collaborative editing poll the server API, which reads and writes through Prisma.
+
+Provision the `silentparcel` schema and its existing tables/permissions before deploying. If tables currently live in `public`, **migrate the existing data, constraints, policies, and triggers** into `silentparcel` first; changing Prisma's schema mapping does not move data. Do not run `prisma db push` against production without reviewing its proposed changes and a backup: it may alter/drop existing objects and will not set up RLS or policies for you. Chat and collaborative editing now poll their server APIs (roughly every 2 seconds); realtime publication is not required.
 
 ### 5. Appwrite Setup
 1. Create a new project in Appwrite
@@ -166,7 +160,7 @@ Visit `http://localhost:3000` to see the application.
 - **`next`**: React framework for production
 - **`react` & `react-dom`**: UI library
 - **`typescript`**: Type safety
-- **`@supabase/supabase-js`**: Database client
+- **`@prisma/client`**: Server-side PostgreSQL client
 - **`appwrite` & `node-appwrite`**: File storage
 - **`adm-zip`**: ZIP file manipulation
 - **`bcryptjs`**: Password hashing

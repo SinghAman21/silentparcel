@@ -1,23 +1,13 @@
 // scripts/cleanup-expired-rooms.js
 // This script deletes chat rooms where is_active is FALSE and creates audit logs.
 require('dotenv').config();
-const { createClient } = require('@supabase/supabase-js');
+const { PrismaClient } = require('@prisma/client');
 
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-if (!supabaseUrl || !supabaseServiceKey) {
-  console.error('Missing required environment variables for Supabase');
-  throw new Error('Missing required environment variables for Supabase');
+if (!process.env.DATABASE_URL) {
+  throw new Error('Missing required environment variable: DATABASE_URL');
 }
 
-// Initialize Supabase admin client
-const supabaseAdmin = createClient(supabaseUrl, supabaseServiceKey, {
-  auth: {
-    autoRefreshToken: false,
-    persistSession: false
-  }
-});
+const prisma = new PrismaClient();
 
 async function deleteInactiveRooms() {
   try {
@@ -27,15 +17,10 @@ async function deleteInactiveRooms() {
 
     // Get all rooms where is_active is FALSE
     console.log('Fetching inactive rooms from database...');
-    const { data: inactiveRooms, error: fetchError } = await supabaseAdmin
-      .from('chat_rooms')
-      .select('room_id, name, room_type, created_by, expires_at, created_at')
-      .eq('is_active', false);
-
-    if (fetchError) {
-      console.error('Error fetching inactive rooms:', fetchError);
-      return;
-    }
+    const inactiveRooms = await prisma.chat_rooms.findMany({
+      where: { is_active: false },
+      select: { room_id: true, name: true, room_type: true, created_by: true, expires_at: true, created_at: true }
+    });
 
     if (!inactiveRooms || inactiveRooms.length === 0) {
       console.log('No inactive rooms found to delete.');
@@ -54,23 +39,18 @@ async function deleteInactiveRooms() {
         
         // Delete the inactive room record
         console.log(`Deleting room record ${room.room_id}...`);
-        const { error: deleteError } = await supabaseAdmin
-          .from('chat_rooms')
-          .delete()
-          .eq('room_id', room.room_id)
-          .eq('is_active', false); // Extra safety check
-
-        if (deleteError) {
-          console.error(`Error deleting room ${room.room_id}:`, deleteError);
-          errorCount++;
+        const { count } = await prisma.chat_rooms.deleteMany({
+          where: { room_id: room.room_id, is_active: false } // Extra safety check
+        });
+        if (count === 0) {
+          console.log(`Room ${room.room_id} is no longer inactive; skipping audit log.`);
           continue;
         }
         
         // Insert audit log for room deletion
         console.log(`Inserting audit log for deleted room ${room.room_id}...`);
-        const { error: auditError } = await supabaseAdmin
-          .from('audit_logs')
-          .insert({
+        try {
+          await prisma.audit_logs.create({ data: {
             action: 'room_record_deleted',
             resource_type: 'chat_room',
             resource_id: room.room_id,
@@ -78,14 +58,13 @@ async function deleteInactiveRooms() {
             metadata: {
               room_name: room.name,
               room_type: room.room_type,
-              expired_at: room.expires_at,
-              created_at: room.created_at,
+              expired_at: room.expires_at?.toISOString() ?? null,
+              created_at: room.created_at?.toISOString() ?? null,
               reason: 'inactive room record deleted',
               deletion_time: new Date().toISOString()
             }
-          });
-
-        if (auditError) {
+          } });
+        } catch (auditError) {
           console.error(`Failed to insert audit log for deleted room ${room.room_id}:`, auditError);
         }
         
@@ -111,6 +90,8 @@ async function deleteInactiveRooms() {
   } catch (error) {
     console.error('❌ Cleanup script failed with error:', error);
     throw error;
+  } finally {
+    await prisma.$disconnect();
   }
 }
 
@@ -120,10 +101,10 @@ if (require.main === module) {
     try {
       await deleteInactiveRooms();
       console.log('\n🎉 Cleanup completed successfully.');
-      process.exit(0);
+      process.exitCode = 0;
     } catch (error) {
       console.error('❌ Cleanup failed:', error);
-      process.exit(1);
+      process.exitCode = 1;
     }
   })();
 }

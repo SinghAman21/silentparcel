@@ -88,13 +88,13 @@ export async function GET(request: NextRequest) {
     // Get messages for the room
     const messages = await prisma.chat_messages.findMany({
       where: { room_id: roomId },
-      orderBy: { created_at: 'asc' },
+      orderBy: { created_at: 'desc' },
       take: limit
     });
 
     return NextResponse.json({
       success: true,
-      messages: messages.map((msg:any) => ({
+      messages: messages.reverse().map((msg:any) => ({
         id: msg.id,
         roomId: msg.room_id,
         username: msg.username,

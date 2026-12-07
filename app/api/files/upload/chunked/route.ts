@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { BUCKETS } from '@/lib/appwrite';
 import { generateId, generateSecureId, validateFileType, validateFileSize, getClientIP, getAllowedTypes, hashPassword, encryptZipFile } from '@/lib/security';
-import { supabaseAdmin } from '@/lib/supabase';
+import { prisma } from '@/lib/prisma';
 import { virusScanner } from '@/lib/virusScanner';
 import { logger } from '@/lib/logger';
 import FormData from 'form-data';
@@ -280,17 +280,23 @@ async function handleCompleteUpload(request: NextRequest) {
         // Cleanup chunks
         await cleanupUploadSession(uploadId, session);
         
-        await supabaseAdmin.from('audit_logs').insert({
-          action: 'virus_detected',
-          resource_type: 'file',
-          resource_id: file.relativePath,
-          ip_address: getClientIP(request),
-          metadata: {
-            filename: file.fileName,
-            signature: scanResult.signature,
-            message: scanResult.message
-          }
-        });
+        try {
+          await prisma.audit_logs.create({
+            data: {
+              action: 'virus_detected',
+              resource_type: 'file',
+              resource_id: file.relativePath,
+              ip_address: getClientIP(request),
+              metadata: {
+                filename: file.fileName,
+                signature: scanResult.signature,
+                message: scanResult.message
+              }
+            }
+          });
+        } catch (auditError) {
+          logger.error('Failed to create audit log:', auditError);
+        }
         
         return NextResponse.json({ 
           error: `File contains malicious content: ${file.fileName}` 
@@ -336,25 +342,22 @@ async function handleCompleteUpload(request: NextRequest) {
     const hashedPassword = session.password ? await hashPassword(session.password) : null;
 
     // Insert main file record
-    const { data: fileRecord, error: insertError } = await supabaseAdmin
-      .from('zip_file_metadata')
-      .insert({
+    let fileRecord;
+    try {
+      fileRecord = await prisma.zip_file_metadata.create({ data: {
         original_name: zipName,
-        size: encrypted.length,
+        size: BigInt(encrypted.length),
         mime_type: 'application/zip',
         download_token: downloadToken,
         edit_token: editToken,
         password: hashedPassword,
-        expiry_date: expiryDate,
+        expiry_date: new Date(expiryDate),
         max_downloads: session.maxDownloads,
         uploaded_by: getClientIP(request),
         appwrite_id: uploadedFile.$id as string,
         encrypted_key: encryptedKey,
-      })
-      .select()
-      .single();
-
-    if (insertError) {
+      } });
+    } catch (insertError: any) {
       await cleanupUploadSession(uploadId, session);
       return NextResponse.json({ error: 'Database error', details: insertError.message }, { status: 500 });
     }
@@ -364,17 +367,15 @@ async function handleCompleteUpload(request: NextRequest) {
       zip_id: fileRecord.id,
       file_name: meta.file_name,
       file_path: meta.file_path,
-      size: meta.size,
+      size: BigInt(meta.size),
       mime_type: meta.mime_type,
       file_token: generateSecureId(),
       extracted: false,
     }));
 
-    const { error: subfileError } = await supabaseAdmin
-      .from('zip_subfile_metadata')
-      .insert(subfileRows);
-
-    if (subfileError) {
+    try {
+      await prisma.zip_subfile_metadata.createMany({ data: subfileRows });
+    } catch (subfileError: any) {
       await cleanupUploadSession(uploadId, session);
       return NextResponse.json({ error: 'Subfile metadata error', details: subfileError.message }, { status: 500 });
     }
@@ -383,19 +384,25 @@ async function handleCompleteUpload(request: NextRequest) {
     await cleanupUploadSession(uploadId, session);
 
     // Log audit event
-    await supabaseAdmin.from('audit_logs').insert({
-      action: 'file_upload',
-      resource_type: 'file',
-      resource_id: fileRecord.id,
-      ip_address: getClientIP(request),
-      metadata: {
-        filename: zipName,
-        size: encrypted.length,
-        mimeType: 'application/zip',
-        subfiles: subfileMetadata.length,
-        uploadMethod: 'chunked'
-      }
-    });
+    try {
+      await prisma.audit_logs.create({
+        data: {
+          action: 'file_upload',
+          resource_type: 'file',
+          resource_id: String(fileRecord.id),
+          ip_address: getClientIP(request),
+          metadata: {
+            filename: zipName,
+            size: encrypted.length,
+            mimeType: 'application/zip',
+            subfiles: subfileMetadata.length,
+            uploadMethod: 'chunked'
+          }
+        }
+      });
+    } catch (auditError) {
+      logger.error('Failed to create audit log:', auditError);
+    }
 
     const baseUrl = process.env.NEXT_PUBLIC_BASE_URL || request.nextUrl.origin;
     const downloadUrl = `${baseUrl}/files/${downloadToken}`;

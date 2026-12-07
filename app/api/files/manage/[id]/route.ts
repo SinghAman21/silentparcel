@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { supabaseAdmin } from '@/lib/supabase';
+import { prisma } from '@/lib/prisma';
 import { BUCKETS } from '@/lib/appwrite';
 import { generateId, generateSecureId, getClientIP, decryptZipFile, encryptZipFile } from '@/lib/security';
 import AdmZip from 'adm-zip';
@@ -24,13 +24,16 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       return NextResponse.json({ valid: false, error: 'Missing edit token' }, { status: 400 });
     }
 
-    const { data: fileRecord, error } = await supabaseAdmin
-      .from('zip_file_metadata')
-      .select('edit_token')
-      .eq('download_token', id)
-      .single();
+    let fileRecord;
+    try {
+      fileRecord = await prisma.zip_file_metadata.findUnique({
+        where: { download_token: id }, select: { edit_token: true }
+      });
+    } catch (error) {
+      console.error('Failed to fetch file metadata:', error);
+    }
 
-    if (error || !fileRecord) {
+    if (!fileRecord) {
       return NextResponse.json({ valid: false, error: 'File not found' }, { status: 404 });
     }
 
@@ -79,13 +82,14 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       return NextResponse.json({ error: 'Missing edit token' }, { status: 400 });
     }
 
-    const { data: fileRecord, error: fetchError } = await supabaseAdmin
-      .from('zip_file_metadata')
-      .select('*')
-      .eq('download_token', id)
-      .single();
+    let fileRecord;
+    try {
+      fileRecord = await prisma.zip_file_metadata.findUnique({ where: { download_token: id } });
+    } catch (fetchError) {
+      console.error('Failed to fetch file metadata:', fetchError);
+    }
 
-    if (fetchError || !fileRecord) {
+    if (!fileRecord) {
       return NextResponse.json({ error: 'File not found' }, { status: 404 });
     }
 
@@ -120,11 +124,14 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     if (filesToDelete.length > 0) {
       console.log('Removing files from ZIP:', filesToDelete.length, 'files');
       for (const fileToken of filesToDelete) {
-        const { data: subfile } = await supabaseAdmin
-          .from('zip_subfile_metadata')
-          .select('file_path')
-          .eq('file_token', fileToken)
-          .single();
+        let subfile;
+        try {
+          subfile = await prisma.zip_subfile_metadata.findUnique({
+            where: { file_token: fileToken }, select: { file_path: true }
+          });
+        } catch (error) {
+          console.error('Failed to fetch subfile metadata:', error);
+        }
         if (subfile && subfile.file_path) {
           zip.deleteFile(subfile.file_path);
           console.log('Removed file from ZIP:', subfile.file_path);
@@ -279,10 +286,15 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
 
     console.log('Updating zip_file_metadata with:', updateFields);
 
-    const { error: updateError } = await supabaseAdmin
-      .from('zip_file_metadata')
-      .update(updateFields)
-      .eq('id', fileRecord.id);
+    let updateError: Error | undefined;
+    try {
+      await prisma.zip_file_metadata.updateMany({
+        where: { id: fileRecord.id },
+        data: { ...updateFields, uploaded_at: new Date(updateFields.uploaded_at) }
+      });
+    } catch (error) {
+      updateError = error as Error;
+    }
 
     if (updateError) {
       console.error('Failed to update zip_file_metadata:', updateError);
@@ -310,10 +322,16 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     console.log('Starting zip_subfile_metadata update process...');
 
     // Get existing subfile metadata to preserve file tokens for unchanged files
-    const { data: existingSubfiles, error: existingFetchError } = await supabaseAdmin
-      .from('zip_subfile_metadata')
-      .select('file_path, file_name, size, mime_type, file_token, extracted, downloaded_at')
-      .eq('zip_id', fileRecord.id);
+    let existingSubfiles;
+    let existingFetchError: Error | undefined;
+    try {
+      existingSubfiles = await prisma.zip_subfile_metadata.findMany({
+        where: { zip_id: fileRecord.id },
+        select: { id: true, file_path: true, file_name: true, size: true, mime_type: true, file_token: true, extracted: true, downloaded_at: true }
+      });
+    } catch (error) {
+      existingFetchError = error as Error;
+    }
 
     if (existingFetchError) {
       console.error('Failed to fetch existing subfile metadata:', existingFetchError);
@@ -325,10 +343,12 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     // Delete subfiles that were marked for deletion
     if (filesToDelete.length > 0) {
       console.log('Deleting files from metadata:', filesToDelete);
-      const { error: deleteError } = await supabaseAdmin
-        .from('zip_subfile_metadata')
-        .delete()
-        .in('file_token', filesToDelete);
+      let deleteError: Error | undefined;
+      try {
+        await prisma.zip_subfile_metadata.deleteMany({ where: { file_token: { in: filesToDelete } } });
+      } catch (error) {
+        deleteError = error as Error;
+      }
       
       if (deleteError) {
         console.error('Failed to delete subfile metadata:', deleteError);
@@ -340,7 +360,12 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     // Insert new files
     if (subfileRows.length > 0) {
       console.log('Inserting new files to metadata:', subfileRows.map(f => f.file_path));
-      const { error: subfileInsertError } = await supabaseAdmin.from('zip_subfile_metadata').insert(subfileRows);
+      let subfileInsertError: Error | undefined;
+      try {
+        await prisma.zip_subfile_metadata.createMany({ data: subfileRows });
+      } catch (error) {
+        subfileInsertError = error as Error;
+      }
       if (subfileInsertError) {
         console.error('Failed to insert new subfile metadata:', subfileInsertError);
         return NextResponse.json({ error: 'Failed to insert new subfile metadata', details: subfileInsertError.message }, { status: 500 });
@@ -371,18 +396,23 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       if (isNewFile || !existingFile) continue;
       
       // Check if file has changed (size, name, etc.)
-      const hasChanged = existingFile.size !== entry.header.size || 
+      const hasChanged = Number(existingFile.size) !== entry.header.size ||
                         existingFile.file_name !== entry.name;
       
       if (hasChanged) {
-        const { error: updateError } = await supabaseAdmin
-          .from('zip_subfile_metadata')
-          .update({
-            file_name: entry.name,
-            size: entry.header.size,
-            mime_type: (entry.header as any).mimeType || existingFile.mime_type || ''
-          })
-          .eq('file_token', existingFile.file_token);
+        let updateError: Error | undefined;
+        try {
+          await prisma.zip_subfile_metadata.updateMany({
+            where: { id: existingFile.id },
+            data: {
+              file_name: entry.name,
+              size: entry.header.size,
+              mime_type: (entry.header as any).mimeType || existingFile.mime_type || ''
+            }
+          });
+        } catch (error) {
+          updateError = error as Error;
+        }
         
         if (updateError) {
           console.error('Failed to update subfile metadata for:', entry.entryName, updateError);
@@ -419,7 +449,12 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     
     // Insert additional files that were missing
     if (additionalSubfileRows.length > 0) {
-      const { error: additionalInsertError } = await supabaseAdmin.from('zip_subfile_metadata').insert(additionalSubfileRows);
+      let additionalInsertError: Error | undefined;
+      try {
+        await prisma.zip_subfile_metadata.createMany({ data: additionalSubfileRows });
+      } catch (error) {
+        additionalInsertError = error as Error;
+      }
       if (additionalInsertError) {
         console.error('Failed to insert additional subfile metadata:', additionalInsertError);
         return NextResponse.json({ error: 'Failed to insert additional subfile metadata', details: additionalInsertError.message }, { status: 500 });
@@ -466,10 +501,15 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     console.log('File update operation completed:', operationSummary);
 
     // Verify metadata synchronization
-    const { data: finalSubfiles, error: verifyError } = await supabaseAdmin
-      .from('zip_subfile_metadata')
-      .select('file_path, file_name')
-      .eq('zip_id', fileRecord.id);
+    let finalSubfiles;
+    let verifyError: Error | undefined;
+    try {
+      finalSubfiles = await prisma.zip_subfile_metadata.findMany({
+        where: { zip_id: fileRecord.id }, select: { file_path: true, file_name: true }
+      });
+    } catch (error) {
+      verifyError = error as Error;
+    }
 
     if (verifyError) {
       console.error('Failed to verify metadata synchronization:', verifyError);
@@ -496,13 +536,17 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       }
     }
 
-    await supabaseAdmin.from('audit_logs').insert({
-      action: 'file_update',
-      resource_type: 'zip',
-      resource_id: fileRecord.id,
-      ip_address: getClientIP(request),
-      metadata: operationSummary
-    });
+    try {
+      await prisma.audit_logs.create({ data: {
+        action: 'file_update',
+        resource_type: 'zip',
+        resource_id: String(fileRecord.id),
+        ip_address: getClientIP(request),
+        metadata: operationSummary
+      } });
+    } catch (error) {
+      console.error('Failed to create audit log:', error);
+    }
 
     // Add cache control headers to ensure fresh data
     const response = NextResponse.json({ 
@@ -553,13 +597,14 @@ export async function DELETE(request: NextRequest, context: { params: Promise<{ 
       return NextResponse.json({ error: 'Missing edit token' }, { status: 400 });
     }
 
-    const { data: fileRecord, error: fetchError } = await supabaseAdmin
-      .from('zip_file_metadata')
-      .select('*')
-      .eq('download_token', id)
-      .single();
+    let fileRecord;
+    try {
+      fileRecord = await prisma.zip_file_metadata.findUnique({ where: { download_token: id } });
+    } catch (fetchError) {
+      console.error('Failed to fetch file metadata:', fetchError);
+    }
 
-    if (fetchError || !fileRecord) {
+    if (!fileRecord) {
       return NextResponse.json({ error: 'File not found' }, { status: 404 });
     }
 
@@ -582,25 +627,31 @@ export async function DELETE(request: NextRequest, context: { params: Promise<{ 
       console.error('Failed to delete file from Appwrite:', err);
     }
 
-    const { error: supabaseDeleteError } = await supabaseAdmin
-      .from('zip_file_metadata')
-      .delete()
-      .eq('id', fileRecord.id);
-
-    if (supabaseDeleteError) {
-      return NextResponse.json({ error: 'Failed to delete file metadata', details: supabaseDeleteError.message }, { status: 500 });
+    let deleteError: Error | undefined;
+    try {
+      await prisma.zip_file_metadata.deleteMany({ where: { id: fileRecord.id } });
+    } catch (error) {
+      deleteError = error as Error;
     }
 
-    await supabaseAdmin.from('audit_logs').insert({
-      action: 'file_deleted',
-      resource_type: 'zip',
-      resource_id: fileRecord.id,
-      ip_address: getClientIP(request),
-      metadata: {
-        filename: fileRecord.original_name,
-        reason: 'user_deleted',
-      }
-    });
+    if (deleteError) {
+      return NextResponse.json({ error: 'Failed to delete file metadata', details: deleteError.message }, { status: 500 });
+    }
+
+    try {
+      await prisma.audit_logs.create({ data: {
+        action: 'file_deleted',
+        resource_type: 'zip',
+        resource_id: String(fileRecord.id),
+        ip_address: getClientIP(request),
+        metadata: {
+          filename: fileRecord.original_name,
+          reason: 'user_deleted',
+        }
+      } });
+    } catch (error) {
+      console.error('Failed to create audit log:', error);
+    }
 
     return NextResponse.json({ success: true });
   } catch (err: any) {

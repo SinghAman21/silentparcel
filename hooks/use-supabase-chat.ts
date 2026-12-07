@@ -1,7 +1,5 @@
 import { useEffect, useState, useCallback, useRef, useMemo } from 'react';
-import { supabase } from '@/lib/supabase';
-import { RealtimeChannel, RealtimePostgresChangesPayload } from '@supabase/supabase-js';
-import * as crypto from 'crypto';
+
 
 // Types
 export interface ChatMessage {
@@ -50,6 +48,7 @@ export interface ChatState {
 }
 
 export interface ChatActions {
+  userId: string;
   sendMessage: (message: string, username: string, messageType?: 'text' | 'system' | 'file') => Promise<ChatMessage>;
   joinRoom: (username: string) => Promise<ChatParticipant>;
   updateParticipantStatus: (username: string, isOnline: boolean) => Promise<ChatParticipant>;
@@ -64,7 +63,7 @@ export interface ChatActions {
 const RETRY_ATTEMPTS = 3;
 const RETRY_DELAY = 1000;
 const MESSAGE_LIMIT = 100;
-const RECONNECT_DELAY = 5000;
+const POLL_INTERVAL_MS = 2000;
 const DEBOUNCE_DELAY = 300;
 
 // Utility functions
@@ -220,9 +219,6 @@ export const useSupabaseChat = (roomId: string): ChatState & ChatActions => {
   });
 
   // Refs
-  const channelRef = useRef<RealtimeChannel | null>(null);
-  const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-  const visibilityTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const isMountedRef = useRef(true);
 
   // Memoized values
@@ -398,231 +394,52 @@ export const useSupabaseChat = (roomId: string): ChatState & ChatActions => {
     }
   }, [roomIdRef, setError, fetchParticipants]);
 
-  // Reconnect function
-  const reconnect = useCallback(async () => {
+  // Poll the server API rather than exposing a Supabase key in the browser.
+  // A successful round trip is what `isConnected` means in polling mode.
+  const refresh = useCallback(async () => {
     if (!roomIdRef) return;
-
     try {
-      console.log('Attempting to reconnect...');
+      const [{ messages }, { participants }] = await Promise.all([
+        ChatAPIClient.fetchMessages(roomIdRef),
+        ChatAPIClient.fetchParticipants(roomIdRef),
+      ]);
+      if (!isMountedRef.current) return;
+      messages.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+      setState(prev => ({
+        ...prev,
+        messages,
+        participants,
+        lastMessageId: messages.length ? messages[messages.length - 1].id : null,
+        isConnected: true,
+        error: null,
+      }));
+    } catch (error) {
+      if (!isMountedRef.current) return;
       setConnected(false);
-
-      // Cleanup existing channel
-      if (channelRef.current) {
-        try {
-          channelRef.current.unsubscribe();
-        } catch (e) {
-          console.warn('Error unsubscribing channel during reconnect', e);
-        }
-        channelRef.current = null;
-      }
-
-      // Clear reconnect timeout
-      if (reconnectTimeoutRef.current) {
-        clearTimeout(reconnectTimeoutRef.current);
-        reconnectTimeoutRef.current = null;
-      }
-
-      // Fetch fresh data
-      await Promise.all([fetchMessages(), fetchParticipants()]);
-
-      // Re-establish real-time connection
-      setupRealtimeConnection();
-    } catch (error) {
-      console.error('Reconnection failed:', error);
-      setError(createError('RECONNECT_FAILED', 'Failed to reconnect'));
-
-      // Schedule another reconnection attempt
-      reconnectTimeoutRef.current = setTimeout(reconnect, RECONNECT_DELAY);
+      setError(createError("POLL_FAILED", error instanceof Error ? error.message : "Failed to refresh room"));
     }
-  }, [roomIdRef, fetchMessages, fetchParticipants, setConnected, setError]);
+  }, [roomIdRef, setConnected, setError]);
 
-  // Setup real-time connection
-  const setupRealtimeConnection = useCallback(() => {
-    if (!roomIdRef || channelRef.current) return;
+  const reconnect = useCallback(async () => {
+    await refresh();
+  }, [refresh]);
 
-    try {
-      const channel = supabase
-        .channel(`chat:${roomIdRef}`)
-        .on(
-          'postgres_changes',
-          {
-            event: 'INSERT',
-            schema: 'public',
-            table: 'chat_messages',
-            filter: `room_id=eq.${roomIdRef}`,
-          },
-          (payload: RealtimePostgresChangesPayload<any>) => {
-            const newMessage = payload.new;
-            if (newMessage && isMountedRef.current) {
-              setState(prev => {
-                // The initial fetch and realtime INSERT race; skip duplicates
-                if (prev.messages.some(m => m.id === newMessage.id)) {
-                  return prev;
-                }
-                return {
-                ...prev,
-                messages: [...prev.messages, {
-                  id: newMessage.id,
-                  roomId: newMessage.room_id,
-                  username: newMessage.username,
-                  message: newMessage.message,
-                  messageType: newMessage.message_type as 'text' | 'system' | 'file',
-                  createdAt: newMessage.created_at,
-                  userId: newMessage.user_id,
-                }],
-                lastMessageId: newMessage.id,
-              };
-              });
-            }
-          }
-        )
-        .on(
-          'postgres_changes',
-          {
-            event: 'INSERT',
-            schema: 'public',
-            table: 'chat_participants',
-            filter: `room_id=eq.${roomIdRef}`,
-          },
-          (payload: RealtimePostgresChangesPayload<any>) => {
-            const newParticipant = payload.new;
-            if (newParticipant && isMountedRef.current) {
-              setState(prev => {
-                if (prev.participants.some(p => p.id === newParticipant.id)) {
-                  return prev;
-                }
-                return {
-                ...prev,
-                participants: [...prev.participants, {
-                  id: newParticipant.id,
-                  roomId: newParticipant.room_id,
-                  username: newParticipant.username,
-                  joinedAt: newParticipant.joined_at,
-                  lastSeen: newParticipant.last_seen,
-                  isOnline: newParticipant.is_online,
-                  userId: newParticipant.user_id,
-                }],
-              };
-              });
-            }
-          }
-        )
-        .on(
-          'postgres_changes',
-          {
-            event: 'UPDATE',
-            schema: 'public',
-            table: 'chat_participants',
-            filter: `room_id=eq.${roomIdRef}`,
-          },
-          (payload: RealtimePostgresChangesPayload<any>) => {
-            const updatedParticipant = payload.new;
-            if (updatedParticipant && isMountedRef.current) {
-              setState(prev => ({
-                ...prev,
-                participants: prev.participants.map(p =>
-                  p.id === updatedParticipant.id
-                    ? {
-                        ...p,
-                        lastSeen: updatedParticipant.last_seen,
-                        isOnline: updatedParticipant.is_online,
-                      }
-                    : p
-                ),
-              }));
-            }
-          }
-        )
-        .on(
-          'postgres_changes',
-          {
-            event: 'DELETE',
-            schema: 'public',
-            table: 'chat_participants',
-            filter: `room_id=eq.${roomIdRef}`,
-          },
-          (payload: RealtimePostgresChangesPayload<any>) => {
-            const deletedParticipant = payload.old as any;
-            if (deletedParticipant?.id && isMountedRef.current) {
-              setState(prev => ({
-                ...prev,
-                participants: prev.participants.filter(p => p.id !== deletedParticipant.id),
-              }));
-            }
-          }
-        )
-        .subscribe((status: string) => {
-          console.log(`Real-time connection status: ${status}`);
-          setConnected(status === 'SUBSCRIBED');
-
-          if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-            console.warn('Real-time connection error, scheduling reconnection...');
-            // Clear any armed timer first so repeated status errors don't stack reconnects
-            if (reconnectTimeoutRef.current) {
-              clearTimeout(reconnectTimeoutRef.current);
-            }
-            reconnectTimeoutRef.current = setTimeout(reconnect, RECONNECT_DELAY);
-          }
-        });
-
-      channelRef.current = channel;
-    } catch (error) {
-      console.error('Error setting up real-time connection:', error);
-      setError(createError('REALTIME_SETUP_FAILED', 'Failed to setup real-time connection'));
-    }
-  }, [roomIdRef, setConnected, setError, reconnect]);
-
-  // Initialize connection and fetch data
   useEffect(() => {
     if (!roomIdRef) return;
-
     isMountedRef.current = true;
-
-    // Fetch initial data with priority on participants
-    const initializeRoom = async () => {
-      try {
-        // Fetch participants first to establish current room state
-        await fetchParticipants();
-        // Then fetch messages
-        await fetchMessages();
-        
-        console.log('Room initialized with participants and messages');
-      } catch (error) {
-        console.error('Failed to initialize room:', error);
-      }
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      await refresh();
+      if (active) timer = setTimeout(poll, POLL_INTERVAL_MS);
     };
-
-    initializeRoom();
-
-    // Setup real-time connection
-    setupRealtimeConnection();
-
-    // Cleanup function
+    void poll();
     return () => {
+      active = false;
       isMountedRef.current = false;
-
-      if (channelRef.current) {
-        try {
-          channelRef.current.unsubscribe();
-        } catch (e) {
-          console.warn('Error unsubscribing channel on unmount', e);
-        }
-        channelRef.current = null;
-      }
-
-      if (reconnectTimeoutRef.current) {
-        clearTimeout(reconnectTimeoutRef.current);
-        reconnectTimeoutRef.current = null;
-      }
-
-      if (visibilityTimeoutRef.current) {
-        clearTimeout(visibilityTimeoutRef.current);
-        visibilityTimeoutRef.current = null;
-      }
-
-      setConnected(false);
+      clearTimeout(timer);
     };
-  }, [roomIdRef, fetchMessages, fetchParticipants, setupRealtimeConnection, setConnected]);
+  }, [roomIdRef, refresh]);
 
   // Handle page visibility changes
   useEffect(() => {
@@ -662,6 +479,7 @@ export const useSupabaseChat = (roomId: string): ChatState & ChatActions => {
 
   return {
     ...state,
+    userId,
     sendMessage,
     joinRoom,
     updateParticipantStatus,

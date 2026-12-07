@@ -1,40 +1,27 @@
 // scripts/cleanup-expired-files.js
 require('dotenv').config();
 console.log('Loaded environment variables.');
-const { createClient } = require('@supabase/supabase-js');
+const { PrismaClient } = require('@prisma/client');
 const fetch = (...args) => import('node-fetch').then(mod => mod.default(...args));
 
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const databaseUrl = process.env.DATABASE_URL;
 const appwrite_project_id = process.env.NEXT_PUBLIC_APPWRITE_PROJECT_ID;
 const appwrite_endpoint = process.env.NEXT_PUBLIC_APPWRITE_ENDPOINT;
 const appwrite_api_key = process.env.APPWRITE_API_KEY;
 const appwrite_bucket = process.env.NEXT_PUBLIC_APPWRITE_BUCKET_KEY;
 
 
-if (!supabaseUrl || !supabaseServiceKey) {
-  console.error('Missing required environment variables for Supabase');
-  throw new Error('Missing required environment variables for Supabase');
+if (!databaseUrl) {
+  throw new Error('Missing required environment variable: DATABASE_URL');
 }
 
-const supabaseAdmin = createClient(supabaseUrl, supabaseServiceKey, {
-  auth: {
-    autoRefreshToken: false,
-    persistSession: false
-  }
-});
-console.log('Supabase admin client created.');
+const prisma = new PrismaClient();
 
 async function cleanup() {
-  console.log('Fetching all file metadata from Supabase...');
-  const { data: files, error } = await supabaseAdmin
-    .from('zip_file_metadata')
-    .select('*');
-
-  if (error) {
-    console.error('Error fetching files:', error);
-    return;
-  }
+  console.log('Fetching all file metadata from database...');
+  const files = await prisma.zip_file_metadata.findMany({
+    select: { id: true, expiry_date: true, appwrite_id: true, uploaded_by: true, original_name: true }
+  });
 
   const now = new Date();
   console.log('Current time:', now.toISOString());
@@ -71,39 +58,37 @@ async function cleanup() {
         // metadata, otherwise the row is retried and skipped forever
         const errorText = await appwriteResponse.text();
         console.error(`Failed to delete file ${file.id} from Appwrite. Status: ${appwriteResponse.status}, Error: ${errorText}`);
-        continue; // Skip to next file, don't delete from Supabase
+        continue; // Skip to next file, don't delete metadata
       }
 
       console.log(`Successfully deleted file ${file.id} from Appwrite.`);
       
-      // Step 2: Only if Appwrite deletion succeeded, delete from Supabase
-      console.log(`Deleting file ${file.id} metadata from Supabase...`);
-      const { error: supabaseError } = await supabaseAdmin.from('zip_file_metadata').delete().eq('id', file.id);
-      
-      if (supabaseError) {
-        console.error(`Failed to delete file ${file.id} metadata from Supabase:`, supabaseError);
-        continue; // Skip audit log if Supabase deletion failed
+      // Step 2: Only if Appwrite deletion succeeded, delete from database
+      console.log(`Deleting file ${file.id} metadata from database...`);
+      const { count } = await prisma.zip_file_metadata.deleteMany({ where: { id: file.id } });
+      if (count === 0) {
+        console.error(`File ${file.id} metadata no longer exists; skipping audit log.`);
+        continue;
       }
       
-      console.log(`Successfully deleted file ${file.id} metadata from Supabase.`);
+      console.log(`Successfully deleted file ${file.id} metadata from database.`);
       
       // Step 3: Only if both deletions succeeded, insert audit log
       console.log(`Inserting audit log for file ${file.id}...`);
-      const { error: auditError } = await supabaseAdmin.from('audit_logs').insert({
-        action: 'file_deleted',
-        resource_type: 'zip',
-        resource_id: file.id,
-        user_id: file.uploaded_by || null,
-        metadata: {
-          filename: file.original_name,
-          reason: 'time limit expired',
-        },
-      });
-      
-      if (auditError) {
-        console.error(`Failed to insert audit log for file ${file.id}:`, auditError);
-      } else {
+      try {
+        await prisma.audit_logs.create({ data: {
+          action: 'file_deleted',
+          resource_type: 'zip',
+          resource_id: String(file.id),
+          user_id: file.uploaded_by || null,
+          metadata: {
+            filename: file.original_name,
+            reason: 'time limit expired',
+          },
+        } });
         console.log(`Successfully inserted audit log for file ${file.id}.`);
+      } catch (auditError) {
+        console.error(`Failed to insert audit log for file ${file.id}:`, auditError);
       }
       
     } catch (err) {
@@ -113,7 +98,15 @@ async function cleanup() {
   console.log('Cleanup script finished.');
 }
 
-cleanup().catch(err => {
+async function run() {
+  try {
+    await cleanup();
+  } finally {
+    await prisma.$disconnect();
+  }
+}
+
+run().catch(err => {
   console.error('Cleanup script failed:', err);
   process.exitCode = 1;
 });

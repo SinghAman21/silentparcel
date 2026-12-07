@@ -107,28 +107,25 @@ export async function POST(
     if (room.expires_at && new Date(room.expires_at) < new Date()) return NextResponse.json({ error: 'Room has expired', details: `Room ${roomId} expired at ${room.expires_at}` }, { status: 410 });
     if (room.room_type === 'chat') return NextResponse.json({ error: 'Code documents are not supported in chat-only rooms' }, { status: 400 });
 
-    // Check if document already exists and update it, or create new one
+    // Creating a document must never overwrite an existing editor's content.
     const existingDoc = await prisma.collaborative_code_documents.findFirst({ where: { room_id: roomId, document_name: docName, is_active: true } });
 
     let document;
     if (existingDoc) {
-      // Update existing document
-      try {
-        const updatedDoc = await prisma.collaborative_code_documents.update({ where: { id: existingDoc.id }, data: { content: content || existingDoc.content, language: docLanguage, last_edited_by: documentCreatedBy, updated_at: new Date() } });
-        document = updatedDoc;
-      } catch (updateError) {
-        console.error('Error updating document:', updateError);
-        return NextResponse.json({ error: 'Failed to update document' }, { status: 500 });
-      }
+      document = existingDoc;
     } else {
       // Create new document
       try {
         const newDoc = await prisma.collaborative_code_documents.create({ data: { room_id: roomId, document_name: docName, language: docLanguage, content: content || '', created_by: documentCreatedBy, last_edited_by: documentCreatedBy } });
         document = newDoc;
       } catch (createError) {
-        console.error('Error creating document:', createError);
-        console.log('chat - create document failed (database error)');
-        return NextResponse.json({ error: 'Failed to create document' }, { status: 500 });
+        // Another client may have created the same named document after our lookup.
+        const concurrentDoc = await prisma.collaborative_code_documents.findFirst({ where: { room_id: roomId, document_name: docName, is_active: true } });
+        if (!concurrentDoc) {
+          console.error('Error creating document:', createError);
+          return NextResponse.json({ error: 'Failed to create document' }, { status: 500 });
+        }
+        document = concurrentDoc;
       }
     }
 

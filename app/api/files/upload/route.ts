@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { BUCKETS } from '@/lib/appwrite';
 import { generateId, generateSecureId, validateFileType, validateFileSize, getClientIP, getAllowedTypes, hashPassword, encryptZipFile } from '@/lib/security';
-import { supabaseAdmin } from '@/lib/supabase';
+import { prisma } from '@/lib/prisma';
 import { virusScanner } from '@/lib/virusScanner';
 import { logger } from '@/lib/logger';
 import FormData from 'form-data';
@@ -18,8 +18,7 @@ export const config = {
 // Utility function to check environment configuration
 function isProperlyConfigured(): boolean {
   return !(
-    !process.env.NEXT_PUBLIC_SUPABASE_URL ||
-    process.env.NEXT_PUBLIC_SUPABASE_URL === 'https://placeholder.supabase.co' ||
+    !process.env.DATABASE_URL ||
     !process.env.NEXT_PUBLIC_APPWRITE_ENDPOINT ||
     process.env.NEXT_PUBLIC_APPWRITE_ENDPOINT === 'https://placeholder.appwrite.io/v1'
   );
@@ -50,18 +49,24 @@ async function validateAndProcessFiles(files: File[], relPaths: string[], reques
     // Virus scan each file
     const scanResult = await virusScanner.scanBuffer(fileBuffer);
     if (!scanResult.isClean) {
-      await supabaseAdmin.from('audit_logs').insert({
-        action: 'virus_detected',
-        resource_type: 'file',
-        resource_id: String(relPath),
-        ip_address: getClientIP(request),
-        // user_agent: request.headers.get('user-agent') || undefined,
-        metadata: {
-          filename: file.name,
-          signature: scanResult.signature,
-          message: scanResult.message
-        }
-      });
+      try {
+        await prisma.audit_logs.create({
+          data: {
+            action: 'virus_detected',
+            resource_type: 'file',
+            resource_id: String(relPath),
+            ip_address: getClientIP(request),
+            // user_agent: request.headers.get('user-agent') || undefined,
+            metadata: {
+              filename: file.name,
+              signature: scanResult.signature,
+              message: scanResult.message
+            }
+          }
+        });
+      } catch (auditError) {
+        logger.error('Failed to create audit log:', auditError);
+      }
       return { error: NextResponse.json({ error: `File contains malicious content: ${file.name}` }, { status: 400 }) };
     }
     
@@ -155,14 +160,14 @@ async function uploadToAppwrite(encrypted: Buffer, zipName: string, fileId: stri
 // Utility function to create audit log
 async function createAuditLog(action: string, resourceId: string, request: NextRequest, metadata: any = {}) {
   try {
-    await supabaseAdmin.from('audit_logs').insert({
+    await prisma.audit_logs.create({ data: {
       action,
       resource_type: 'zip',
       resource_id: resourceId,
       ip_address: getClientIP(request),
       // user_agent: request.headers.get('user-agent') || undefined,
       metadata
-    });
+    } });
   } catch (err: any) {
     logger.error('Failed to create audit log:', err);
   }
@@ -296,27 +301,27 @@ export async function POST(request: NextRequest) {
       hashedPassword = await hashPassword(password);
     }
 
-    // Store file metadata in Supabase, including Appwrite file UID and encryptedKey
-    const { data: fileRecord, error: fileInsertError } = await supabaseAdmin.from('zip_file_metadata').insert([
-      {
+    // Store file metadata, including Appwrite file UID and encryptedKey
+    let fileRecord;
+    try {
+      fileRecord = await prisma.zip_file_metadata.create({ data: {
         original_name: zipName,
-        size: encrypted.length,
+        size: BigInt(encrypted.length),
         mime_type: 'application/zip',
         download_token: generateSecureId(),
         edit_token: generateSecureId(),
         password: hashedPassword,
-        expiry_date: expiryDate,
+        expiry_date: new Date(expiryDate),
         max_downloads: maxDownloads,
         download_count: 0,
         is_active: true,
-        uploaded_at: new Date().toISOString(),
+        uploaded_at: new Date(),
         uploaded_by: getClientIP(request),
         appwrite_id: uploadedFile.$id, // Store Appwrite file UID
         encrypted_key: encryptedKey // Store encrypted AES key
-      }
-    ]).select().single();
-    if (fileInsertError) {
-      logger.error('Supabase file insert error:', fileInsertError);
+      } });
+    } catch (fileInsertError: any) {
+      logger.error('File insert error:', fileInsertError);
       return NextResponse.json(
         { error: 'Failed to save file metadata in Supabase', details: fileInsertError.message },
         { status: 500 }
@@ -324,20 +329,21 @@ export async function POST(request: NextRequest) {
     }
     const zipId = fileRecord.id;
 
-    // Store subfile metadata in Supabase
+    // Store subfile metadata
     const subfileRows = subfileMetadata.map(meta => ({
       zip_id: zipId,
       file_name: meta.file_name,
       file_path: meta.file_path,
-      size: meta.size,
+      size: BigInt(meta.size),
       mime_type: meta.mime_type,
       file_token: generateSecureId(),
       extracted: false,
       // downloaded_at: null
     }));
-    const { error: subfileInsertError } = await supabaseAdmin.from('zip_subfile_metadata').insert(subfileRows);
-    if (subfileInsertError) {
-      logger.error('Supabase subfile insert error:', subfileInsertError);
+    try {
+      await prisma.zip_subfile_metadata.createMany({ data: subfileRows });
+    } catch (subfileInsertError: any) {
+      logger.error('Subfile insert error:', subfileInsertError);
       return NextResponse.json(
         { error: 'Failed to save subfile metadata in Supabase', details: subfileInsertError.message },
         { status: 500 }
@@ -345,7 +351,7 @@ export async function POST(request: NextRequest) {
     }
 
     // Log audit event
-    await createAuditLog('file_upload', zipId, request, {
+    await createAuditLog('file_upload', String(zipId), request, {
       filename: zipName,
       size: encrypted.length,
       mimeType: 'application/zip',

@@ -56,9 +56,6 @@ importers:
       '@radix-ui/react-toast':
         specifier: ^1.2.14
         version: 1.2.14(@types/react-dom@18.2.7)(@types/react@18.2.25)(react-dom@19.2.5(react@19.2.4))(react@19.2.4)
-      '@supabase/supabase-js':
-        specifier: ^2.52.1
-        version: 2.52.1(bufferutil@4.0.9)(utf-8-validate@6.0.5)
       '@tailwindcss/postcss':
         specifier: ^4.1.11
         version: 4.1.11

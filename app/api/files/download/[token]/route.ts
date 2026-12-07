@@ -3,16 +3,14 @@ export const runtime = "nodejs";
 import { NextRequest, NextResponse } from "next/server";
 import { storage, BUCKETS } from "@/lib/appwrite";
 import { verifyPassword, getClientIP, decryptZipFile } from "@/lib/security";
-import { supabaseAdmin } from "@/lib/supabase";
+import { prisma } from "@/lib/prisma";
 import AdmZip from "adm-zip";
 import stream from "stream";
 
 // Checks if the environment is properly configured for storage access
 function isProperlyConfigured() {
   return (
-    process.env.NEXT_PUBLIC_SUPABASE_URL &&
-    process.env.NEXT_PUBLIC_SUPABASE_URL !==
-    "https://placeholder.supabase.co" &&
+    process.env.DATABASE_URL &&
     process.env.NEXT_PUBLIC_APPWRITE_ENDPOINT &&
     process.env.NEXT_PUBLIC_APPWRITE_ENDPOINT !==
     "https://placeholder.appwrite.io/v1"
@@ -60,13 +58,14 @@ async function getAppwriteFileBuffer(filePromise: Promise<any>): Promise<Buffer>
 // Validates file access and permissions
 async function validateFileAccess(token: string, password?: string | null) {
   console.log('Fetching file metadata from database');
-  const { data: fileRecord, error: supabaseError } = await supabaseAdmin
-    .from("zip_file_metadata")
-    .select("*")
-    .eq("download_token", token)
-    .single();
+  let fileRecord;
+  try {
+    fileRecord = await prisma.zip_file_metadata.findUnique({ where: { download_token: token } });
+  } catch (error) {
+    console.error('Failed to fetch file metadata', error);
+  }
 
-  if (supabaseError || !fileRecord) {
+  if (!fileRecord) {
     console.log('File not found or expired');
     return { error: NextResponse.json({ error: "File not found or expired" }, { status: 404 }) };
   }
@@ -140,57 +139,52 @@ async function updateDownloadCountAndCleanup(fileRecord: any, request: NextReque
       shouldDeactivate = true;
     }
 
-    const { error: updateError } = await supabaseAdmin
-      .from("zip_file_metadata")
-      .update({
-        download_count: newDownloadCount,
-        last_downloaded_at: now.toISOString(),
-        is_active: !shouldDeactivate
-      })
-      .eq("id", fileRecord.id);
-
-    if (updateError) {
-      console.error('Failed to update download count', updateError);
-    } else {
+    try {
+      await prisma.zip_file_metadata.updateMany({
+        where: { id: fileRecord.id },
+        data: {
+          download_count: newDownloadCount,
+          last_downloaded_at: now,
+          is_active: !shouldDeactivate
+        }
+      });
       console.log('Download count incremented');
+    } catch (updateError) {
+      console.error('Failed to update download count', updateError);
     }
 
     if (shouldDeactivate) {
       try {
         await storage.deleteFile(BUCKETS.FILES, fileRecord.appwrite_id);
-        const { error: deleteError } = await supabaseAdmin
-          .from("zip_file_metadata")
-          .delete()
-          .eq("id", fileRecord.id);
-
-        if (deleteError) {
+        try {
+          await prisma.zip_file_metadata.deleteMany({ where: { id: fileRecord.id } });
+        } catch (deleteError) {
           console.error('Failed to delete zip_file_metadata row:', deleteError);
-        } else {
-          console.log('File and metadata deleted after expiry or max downloads');
-          let userId = 'human';
-          if (newDownloadCount >= fileRecord.max_downloads) {
-            userId = 'download_limit';
-          } else if (now > expiryDate) {
-            userId = 'time_limit';
-          }
-
-          await supabaseAdmin.from("audit_logs").insert({
-            action: "file_deleted",
-            resource_type: "zip",
-            resource_id: fileRecord.id,
-            user_id: userId,
-            ip_address: getClientIP(request),
-            // // user_agent: request.headers.get("user-agent"),
-            metadata: {
-              filename: fileRecord.original_name,
-              reason: (newDownloadCount >= fileRecord.max_downloads) ? 'max_downloads_reached' : 'expired',
-              downloadCount: newDownloadCount,
-              expiryDate: fileRecord.expiry_date
-            },
-          });
+          return;
         }
+        console.log('File and metadata deleted after expiry or max downloads');
+        let userId = 'human';
+        if (newDownloadCount >= fileRecord.max_downloads) {
+          userId = 'download_limit';
+        } else if (now > expiryDate) {
+          userId = 'time_limit';
+        }
+
+        await prisma.audit_logs.create({ data: {
+          action: "file_deleted",
+          resource_type: "zip",
+          resource_id: String(fileRecord.id),
+          user_id: userId,
+          ip_address: getClientIP(request),
+          metadata: {
+            filename: fileRecord.original_name,
+            reason: (newDownloadCount >= fileRecord.max_downloads) ? 'max_downloads_reached' : 'expired',
+            downloadCount: newDownloadCount,
+            expiryDate: fileRecord.expiry_date?.toISOString() ?? null
+          },
+        } });
       } catch (err) {
-        console.error('Error deleting file from Appwrite or Supabase', err);
+        console.error('Error deleting file from Appwrite or database', err);
       }
     }
   } catch (err) {
@@ -201,10 +195,10 @@ async function updateDownloadCountAndCleanup(fileRecord: any, request: NextReque
 // Creates audit log entry
 async function createAuditLog(action: string, fileRecord: any, request: NextRequest, additionalMetadata: any = {}) {
   try {
-    await supabaseAdmin.from("audit_logs").insert({
+    await prisma.audit_logs.create({ data: {
       action,
       resource_type: "zip",
-      resource_id: fileRecord.id,
+      resource_id: String(fileRecord.id),
       ip_address: getClientIP(request),
       // user_agent: request.headers.get("user-agent"),
       metadata: {
@@ -212,7 +206,7 @@ async function createAuditLog(action: string, fileRecord: any, request: NextRequ
         downloadCount: (fileRecord.download_count || 0) + 1,
         ...additionalMetadata
       },
-    });
+    } });
   } catch (err) {
     console.error('Failed to create audit log:', err);
   }
@@ -285,14 +279,14 @@ export async function GET(
       const metadata = {
         id: fileRecord.id,
         name: fileRecord.original_name,
-        size: fileRecord.size,
+        size: Number(fileRecord.size),
         type: fileRecord.mime_type,
         uploadDate: fileRecord.uploaded_at,
         downloadCount: fileRecord.download_count,
         maxDownloads: fileRecord.max_downloads,
         expiryDate: fileRecord.expiry_date,
         isPasswordProtected: !!fileRecord.password,
-        virusScanStatus: fileRecord.virus_scan_status,
+        virusScanStatus: undefined,
         appwrite_id: fileRecord.appwrite_id,
         isActive: fileRecord.is_active
       };
@@ -438,14 +432,19 @@ export async function POST(
           throw new Error("Selected file is empty or unreadable");
         }
 
-        const { data: subfileRecord, error: subfileError } = await supabaseAdmin
-          .from("zip_subfile_metadata")
-          .select("mime_type, file_name")
-          .eq("zip_id", fileRecord.id)
-          .eq("file_path", entry.entryName)
-          .single();
-
-        if (subfileError) {
+        let subfileRecord;
+        try {
+          const matches = await prisma.zip_subfile_metadata.findMany({
+            where: { zip_id: fileRecord.id, file_path: entry.entryName },
+            select: { mime_type: true, file_name: true },
+            take: 2
+          });
+          if (matches.length !== 1) {
+            console.warn("Expected exactly one subfile metadata row for mime type");
+          } else {
+            subfileRecord = matches[0];
+          }
+        } catch (subfileError) {
           console.warn("Failed to fetch subfile metadata for mime type:", subfileError);
         }
 
